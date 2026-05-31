@@ -1,0 +1,19 @@
+data: 2026-03-08
+task_id: K001
+num_queries: 50
+cam_size: 224
+resnet: resnet18
+data_quantity: 246
+epoches: 20000
+lr: 1e-5
+data_enhanced: false
+init_position: [250, -200, 145, 180, -90, 0] [250, 200, 145, 180, -90, 0]
+
+【单机多卡】
+
+修改内容：
+2026.03.07 - 16:46
+- 筛数据，只保留香蕉在右的数据包，同时删除首帧和尾帧距离初始点过于远的数据（515 -> 246，首帧10mm，尾帧50mm）
+- model/utils中【start_ts - 1】->【start_ts - 0】
+- detr/models/detr_vae中decoder最后将隐藏层转为action时，原来取[0]层transformer的输出，改为[-1]最后一层的输出
+- 本地和开发机代码同步
