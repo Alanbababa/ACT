@@ -5,9 +5,11 @@ import torch
 USE_DEPTH_ANYTHING = False
 USE_LANG_SAM = False
 
-# 路径与设备（双臂训练共用）
+# 路径与设备
 DATA_DIR = '/root/Users/liuxiaohang/Data/K001/ACT/hdf5_output_224_rgb_rpy_newP2_filtered'
 CHECKPOINT_DIR = '/root/Users/liuxiaohang/ACT_DualArm_rpy/ckpt'
+SINGLE_ARM_DATA_DIR = DATA_DIR
+SINGLE_ARM_CHECKPOINT_DIR = CHECKPOINT_DIR.replace('DualArm', 'SingleArm')
 device = 'cpu'
 if torch.cuda.is_available():
     device = 'cuda'
@@ -58,8 +60,38 @@ DUAL_ARM_TRAIN_CONFIG = {
     'checkpoint_dir': CHECKPOINT_DIR,
 }
 
+# 单臂任务配置 (xyz+rpy: 7 维 qpos/action)
+# 与 CONVERSION_raw2hdf5.py 的单臂输出保持一致：
+# /action, /observations/qpos, /observations/images/front
+SINGLE_ARM_TASK_CONFIG = {
+    'dataset_dir': SINGLE_ARM_DATA_DIR,
+    'episode_len': 310,
+    'state_dim': 7,   # xyz+rpy+gripper
+    'action_dim': 7,
+    'cam_width': 224,
+    'cam_height': 224,
+    'camera_names': ['front'],
+    # 数据范围：None 表示用目录下全部 .hdf5；字符串如 "0-30,50-100" 表示只用这些 episode 区间（闭区间）
+    'episode_ranges': None,
+}
+
+# 单臂策略配置 (ACT)
+SINGLE_ARM_POLICY_CONFIG = DUAL_ARM_POLICY_CONFIG.copy()
+SINGLE_ARM_POLICY_CONFIG.update({
+    'camera_names': ['front'],
+    'state_dim': 7,
+    'detrvae_input_dim': 7,
+})
+
+# 单臂训练配置
+SINGLE_ARM_TRAIN_CONFIG = DUAL_ARM_TRAIN_CONFIG.copy()
+SINGLE_ARM_TRAIN_CONFIG.update({
+    'checkpoint_dir': SINGLE_ARM_CHECKPOINT_DIR,
+})
+
 # wandb（可选）
 WANDB_CONFIG = {
     'enabled': True,
     'project': 'OneStar_ACT_dual_arm',
+    'single_arm_project': 'OneStar_ACT_single_arm',
 }

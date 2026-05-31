@@ -162,6 +162,120 @@ def load_data(dataset_dir, num_episodes, camera_names, batch_size_train, batch_s
 
     return train_dataloader, val_dataloader, norm_stats, train_dataset.is_sim
 
+# ==================== 单臂（CONVERSION_raw2hdf5.py 根目录格式） ====================
+
+
+class EpisodicDatasetSingleArm(torch.utils.data.Dataset):
+    """单臂 HDF5 数据：每条样本返回 image、qpos(7)、action(T,7)、is_pad。"""
+    def __init__(self, episode_ids, dataset_dir, camera_names, norm_stats, episode_files):
+        super(EpisodicDatasetSingleArm).__init__()
+        self.episode_ids = episode_ids
+        self.dataset_dir = dataset_dir
+        self.camera_names = camera_names
+        self.norm_stats = norm_stats
+        self.episode_files = episode_files
+
+    def __len__(self):
+        return len(self.episode_ids)
+
+    def __getitem__(self, index):
+        sample_full_episode = False
+        real_idx = self.episode_ids[index]
+        dataset_path = os.path.join(self.dataset_dir, self.episode_files[real_idx])
+        with h5py.File(dataset_path, 'r') as root:
+            action_ds = root['action']
+            episode_len = action_ds.shape[0]
+            if sample_full_episode:
+                start_ts = 0
+            else:
+                start_ts = np.random.choice(episode_len)
+
+            qpos = root['observations/qpos'][start_ts].astype(np.float32)
+            image_dict = {}
+            for cam_name in self.camera_names:
+                image_dict[cam_name] = root[f'observations/images/{cam_name}'][start_ts]
+
+            action = action_ds[start_ts:].astype(np.float32)
+            action_len = action.shape[0]
+
+        original_action_shape = (episode_len, action.shape[1])
+        padded_action = np.zeros(original_action_shape, dtype=np.float32)
+        padded_action[:action_len] = action
+        is_pad = np.zeros(episode_len)
+        is_pad[action_len:] = 1
+
+        all_cam_images = []
+        for cam_name in self.camera_names:
+            all_cam_images.append(image_dict[cam_name])
+        all_cam_images = np.stack(all_cam_images, axis=0)
+
+        image_data = torch.from_numpy(all_cam_images)
+        qpos_data = torch.from_numpy(qpos).float()
+        action_data = torch.from_numpy(padded_action).float()
+        is_pad = torch.from_numpy(is_pad).bool()
+
+        image_data = torch.einsum('k h w c -> k c h w', image_data)
+        image_data = image_data / 255.0
+        action_data = (action_data - self.norm_stats["action_mean"]) / self.norm_stats["action_std"]
+        qpos_data = (qpos_data - self.norm_stats["qpos_mean"]) / self.norm_stats["qpos_std"]
+        action_data = action_data.float()
+        qpos_data = qpos_data.float()
+
+        return image_data, qpos_data, action_data, is_pad
+
+
+def get_norm_stats_single_arm(dataset_dir, episode_files):
+    all_qpos = []
+    all_action = []
+    for fname in episode_files:
+        path = os.path.join(dataset_dir, fname)
+        with h5py.File(path, 'r') as root:
+            qpos = root['observations/qpos'][()].astype(np.float32)
+            action = root['action'][()].astype(np.float32)
+        all_qpos.append(qpos)
+        all_action.append(action)
+    all_qpos = np.concatenate(all_qpos, axis=0)
+    all_action = np.concatenate(all_action, axis=0)
+    action_mean = all_action.mean(axis=0)
+    action_std = all_action.std(axis=0)
+    action_std = np.clip(action_std, 1e-2, np.inf)
+    qpos_mean = all_qpos.mean(axis=0)
+    qpos_std = all_qpos.std(axis=0)
+    qpos_std = np.clip(qpos_std, 1e-2, np.inf)
+    stats = {
+        "action_mean": action_mean.astype(np.float32),
+        "action_std": action_std.astype(np.float32),
+        "qpos_mean": qpos_mean.astype(np.float32),
+        "qpos_std": qpos_std.astype(np.float32),
+        "example_qpos": all_qpos[:1],
+    }
+    return stats
+
+
+def load_data_single_arm(dataset_dir, num_episodes, camera_names, batch_size_train, batch_size_val, episode_files=None, return_datasets=False):
+    if episode_files is None:
+        episode_files = [f'episode_{i:06d}.hdf5' for i in range(num_episodes)]
+    assert len(episode_files) == num_episodes
+    if not return_datasets:
+        print(f'\nSingle-arm data from: {dataset_dir}, {num_episodes} episodes\n')
+    train_ratio = 0.8
+    shuffled_indices = np.random.permutation(num_episodes)
+    if num_episodes == 1:
+        train_indices = shuffled_indices
+        val_indices = shuffled_indices
+    else:
+        split = min(max(1, int(train_ratio * num_episodes)), num_episodes - 1)
+        train_indices = shuffled_indices[:split]
+        val_indices = shuffled_indices[split:]
+    norm_stats = get_norm_stats_single_arm(dataset_dir, episode_files)
+    train_dataset = EpisodicDatasetSingleArm(train_indices, dataset_dir, camera_names, norm_stats, episode_files)
+    val_dataset = EpisodicDatasetSingleArm(val_indices, dataset_dir, camera_names, norm_stats, episode_files)
+    if return_datasets:
+        return train_dataset, val_dataset, norm_stats
+    train_dataloader = DataLoader(train_dataset, batch_size=batch_size_train, shuffle=True, pin_memory=True, num_workers=1, prefetch_factor=1)
+    val_dataloader = DataLoader(val_dataset, batch_size=batch_size_val, shuffle=True, pin_memory=True, num_workers=1, prefetch_factor=1)
+    return train_dataloader, val_dataloader, norm_stats, False
+
 # ==================== 双臂（当前使用） ====================
 
 class EpisodicDatasetDualArm(torch.utils.data.Dataset):
@@ -268,8 +382,13 @@ def load_data_dual_arm(dataset_dir, num_episodes, camera_names, batch_size_train
         print(f'\nDual-arm data from: {dataset_dir}, {num_episodes} episodes\n')
     train_ratio = 0.8
     shuffled_indices = np.random.permutation(num_episodes)
-    train_indices = shuffled_indices[:int(train_ratio * num_episodes)]
-    val_indices = shuffled_indices[int(train_ratio * num_episodes):]
+    if num_episodes == 1:
+        train_indices = shuffled_indices
+        val_indices = shuffled_indices
+    else:
+        split = min(max(1, int(train_ratio * num_episodes)), num_episodes - 1)
+        train_indices = shuffled_indices[:split]
+        val_indices = shuffled_indices[split:]
     norm_stats = get_norm_stats_dual_arm(dataset_dir, robot_prefixes, episode_files)
     train_dataset = EpisodicDatasetDualArm(train_indices, dataset_dir, camera_names, norm_stats, robot_prefixes, episode_files)
     val_dataset = EpisodicDatasetDualArm(val_indices, dataset_dir, camera_names, norm_stats, robot_prefixes, episode_files)

@@ -78,8 +78,10 @@ def setup_ddp():
         rank = int(os.environ['RANK'])
         world_size = int(os.environ['WORLD_SIZE'])
         local_rank = int(os.environ.get('LOCAL_RANK', 0))
-        dist.init_process_group(backend='nccl', rank=rank, world_size=world_size)
-        torch.cuda.set_device(local_rank)
+        backend = 'nccl' if torch.cuda.is_available() else 'gloo'
+        dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
         return rank, world_size, local_rank
     return 0, 1, 0
 
@@ -87,6 +89,10 @@ def setup_ddp():
 def cleanup_ddp():
     if dist.is_initialized():
         dist.destroy_process_group()
+
+
+def unwrap_policy(policy):
+    return policy.module if isinstance(policy, DDP) else policy
 
 
 def forward_pass(data, policy, device):
@@ -125,14 +131,18 @@ def train_bc(rank, world_size, train_dataloader, val_dataloader, train_sampler, 
         }
         wandb.init(project=WANDB_CONFIG.get('project', 'ACT_dual_arm'), name=task, config=wandb_cfg)
 
-    policy = make_policy(policy_config['policy_class'], policy_config)
-    policy = policy.to(device)
-    if device.type == 'cuda':
-        policy = DDP(policy, device_ids=[device.index], find_unused_parameters=True)
-    else:
-        policy = DDP(policy, device_ids=[], find_unused_parameters=True)
+    import detr.main as detr_main
+    detr_main.device = str(device)
 
-    optimizer = policy.module.configure_optimizers()
+    policy = make_policy(policy_config['policy_class'], policy_config).to(device)
+    if world_size > 1:
+        if device.type == 'cuda':
+            policy = DDP(policy, device_ids=[device.index], find_unused_parameters=True)
+        else:
+            policy = DDP(policy, find_unused_parameters=True)
+
+    policy_to_save = unwrap_policy(policy)
+    optimizer = policy_to_save.configure_optimizers()
     if is_main:
         os.makedirs(checkpoint_dir, exist_ok=True)
 
@@ -158,16 +168,11 @@ def train_bc(rank, world_size, train_dataloader, val_dataloader, train_sampler, 
             epoch_val_count = torch.tensor(0, device=device, dtype=torch.long)
             for batch_idx, data in enumerate(val_dataloader):
                 forward_dict = forward_pass(data, policy, device)
+                batch_size = data[0].shape[0]
                 for k in loss_keys:
                     if k in forward_dict:
-                        v = forward_dict[k].detach()
-                        if v.dim() == 0:
-                            v = v.unsqueeze(0)
-                        val_sums[k] = val_sums[k] + v.sum()
-                ref = forward_dict['loss'].detach()
-                if ref.dim() == 0:
-                    ref = ref.unsqueeze(0)
-                epoch_val_count = epoch_val_count + ref.shape[0]
+                        val_sums[k] = val_sums[k] + forward_dict[k].detach() * batch_size
+                epoch_val_count = epoch_val_count + batch_size
             if dist.is_initialized():
                 for k in loss_keys:
                     dist.all_reduce(val_sums[k], op=dist.ReduceOp.SUM)
@@ -180,7 +185,7 @@ def train_bc(rank, world_size, train_dataloader, val_dataloader, train_sampler, 
                 validation_history.append({k: torch.tensor(v) for k, v in epoch_val_losses.items()})
                 if epoch_val_loss < min_val_loss:
                     min_val_loss = epoch_val_loss
-                    best_ckpt_info = (epoch, min_val_loss, deepcopy(policy.module.state_dict()))
+                    best_ckpt_info = (epoch, min_val_loss, deepcopy(policy_to_save.state_dict()))
                 print(f'Val loss:   {epoch_val_loss:.5f}  (l1={epoch_val_losses["l1"]:.5f}, kl={epoch_val_losses["kl"]:.5f})')
                 epoch_iter.set_postfix(val_loss=f'{epoch_val_loss:.5f}', refresh=False)
                 if WANDB_AVAILABLE and WANDB_CONFIG.get('enabled', True):
@@ -199,16 +204,11 @@ def train_bc(rank, world_size, train_dataloader, val_dataloader, train_sampler, 
             if (batch_idx + 1) % grad_accum == 0:
                 optimizer.step()
                 optimizer.zero_grad()
+            batch_size = data[0].shape[0]
             for k in loss_keys:
                 if k in forward_dict:
-                    lo = forward_dict[k].detach()
-                    if lo.dim() == 0:
-                        lo = lo.unsqueeze(0)
-                    train_sums[k] = train_sums[k] + lo.sum()
-            ref = forward_dict['loss'].detach()
-            if ref.dim() == 0:
-                ref = ref.unsqueeze(0)
-            epoch_train_count = epoch_train_count + ref.shape[0]
+                    train_sums[k] = train_sums[k] + forward_dict[k].detach() * batch_size
+            epoch_train_count = epoch_train_count + batch_size
             num_train_batches = batch_idx + 1
         if num_train_batches > 0 and num_train_batches % grad_accum != 0:
             optimizer.step()
@@ -234,7 +234,7 @@ def train_bc(rank, world_size, train_dataloader, val_dataloader, train_sampler, 
 
             if epoch % 200 == 0:
                 ckpt_path = os.path.join(checkpoint_dir, f"policy_epoch_{epoch}_seed_{train_cfg['seed']}.ckpt")
-                torch.save(policy.module.state_dict(), ckpt_path)
+                torch.save(policy_to_save.state_dict(), ckpt_path)
                 if train_history and validation_history:
                     plot_history(train_history, validation_history, epoch, checkpoint_dir, train_cfg['seed'])
 
@@ -243,7 +243,7 @@ def train_bc(rank, world_size, train_dataloader, val_dataloader, train_sampler, 
 
     if is_main:
         ckpt_path = os.path.join(checkpoint_dir, 'policy_last.ckpt')
-        torch.save(policy.module.state_dict(), ckpt_path)
+        torch.save(policy_to_save.state_dict(), ckpt_path)
         if best_ckpt_info is not None:
             best_ckpt_path = os.path.join(checkpoint_dir, 'policy_best.ckpt')
             torch.save(best_ckpt_info[2], best_ckpt_path)
